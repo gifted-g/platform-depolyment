@@ -1,0 +1,315 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: Production-grade RDS PostgreSQL for Hoop Microservices with Multi-AZ, Encryption, and Enhanced Monitoring
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [prod, staging]
+    Description: Deployment environment (prod or staging)
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC ID where the RDS instance will be deployed
+
+  PrivateSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: List of private subnet IDs for RDS
+    MinItems: 2
+    MaxItems: 3
+
+  DBInstanceClass:
+    Type: String
+    Default: db.r5.large
+    AllowedValues:
+      - db.t3.medium
+      - db.r5.large
+      - db.r5.xlarge
+      - db.r5.2xlarge
+    Description: RDS instance class
+
+  AllocatedStorage:
+    Type: Number
+    Default: 100
+    MinValue: 20
+    MaxValue: 65536
+    Description: Storage size in GB
+
+  MaxAllocatedStorage:
+    Type: Number
+    Default: 200
+    MinValue: 100
+    MaxValue: 65536
+    Description: Maximum storage size for autoscaling in GB
+
+  DBName:
+    Type: String
+    Default: hoopdb
+    Description: Initial database name
+
+  DBUsername:
+    Type: String
+    Default: masteruser
+    NoEcho: true
+    Description: Master username for the database
+    AllowedPattern: '[a-zA-Z][a-zA-Z0-9]*'
+    ConstraintDescription: Must begin with a letter and contain only alphanumeric characters
+
+  DBPassword:
+    Type: String
+    NoEcho: true
+    Description: Master password for the database
+    MinLength: 8
+    MaxLength: 128
+    AllowedPattern: '(?=^.{8,128}$)(?=.*[0-9])(?=.*[A-Z])(?=.*[a-z])(?=.*[^A-Za-z0-9]).*'
+    ConstraintDescription: Must be 8-128 characters long and include at least one uppercase letter, one lowercase letter, one number, and one special character
+
+  BackupRetentionPeriod:
+    Type: Number
+    Default: 35
+    MinValue: 1
+    MaxValue: 35
+    Description: Number of days to retain automated backups (1-35)
+
+  PreferredBackupWindow:
+    Type: String
+    Default: '03:00-04:00'
+    Description: Preferred backup window (UTC)
+
+  PreferredMaintenanceWindow:
+    Type: String
+    Default: 'sun:04:00-sun:05:00'
+    Description: Preferred maintenance window (UTC)
+
+  MultiAZ:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Enable Multi-AZ deployment for high availability
+
+Resources:
+  # KMS Key for RDS Encryption
+  RDSKMSKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: KMS key for RDS encryption
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Id: key-default-1
+        Statement:
+          - Sid: Enable IAM User Permissions
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-rds-kms-key"
+        - Key: Environment
+          Value: !Ref Environment
+
+  RDSKMSKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${Environment}-rds-key'
+      TargetKeyId: !Ref RDSKMSKey
+
+  # Security Group for RDS
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow PostgreSQL only from ECS Tasks
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Allow all outbound
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-rds-sg"
+        - Key: Environment
+          Value: !Ref Environment
+
+  RDSSecurityGroupIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt RDSSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !ImportValue
+        'Fn::Sub': '${Environment}-ecs-cluster-ECSSecurityGroupId'
+
+  # Subnet group for private subnets
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for RDS
+      SubnetIds: !Ref PrivateSubnets
+      DBSubnetGroupName: !Sub "${Environment}-rds-subnet-group"
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-rds-subnet-group"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Store DB credentials in Secrets Manager
+  DBSecret:
+    Type: AWS::SecretsManager::Secret
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Sub "${Environment}/rds/postgres"
+      Description: RDS PostgreSQL Credentials
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username":"${DBUsername}"}'
+        GenerateStringKey: 'password'
+        PasswordLength: 30
+        ExcludePunctuation: false
+        ExcludeCharacters: '"@/\'
+      KmsKeyId: !Ref RDSKMSKey
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-rds-credentials"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # RDS Parameter Group
+  DBParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: PostgreSQL parameter group for Hoop
+      Family: postgres15
+      Parameters:
+        max_connections: '200'
+        shared_preload_libraries: 'pg_stat_statements,auto_explain'
+        track_io_timing: '1'
+        log_statement: 'all'
+        log_min_duration_statement: '1000'  # 1 second
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-rds-parameter-group"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # RDS Option Group
+  DBOptionGroup:
+    Type: AWS::RDS::OptionGroup
+    Properties:
+      EngineName: postgres
+      MajorEngineVersion: '15.5'
+      OptionGroupDescription: PostgreSQL Option Group for Hoop
+      OptionConfigurations:
+        - OptionName: 'PostgreSQL'
+          OptionVersion: '15.5'
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-rds-option-group"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # PostgreSQL Instance
+  RDSInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub "${Environment}-hoop-postgres"
+      AllocatedStorage: !Ref AllocatedStorage
+      MaxAllocatedStorage: !Ref MaxAllocatedStorage
+      DBInstanceClass: !Ref DBInstanceClass
+      Engine: postgres
+      EngineVersion: '15.5'
+      MasterUsername: !GetAtt DBSecret.SecretValueFromStack.Username
+      MasterUserPassword: !GetAtt DBSecret.SecretValueFromStack.Password
+      VPCSecurityGroups:
+        - !GetAtt RDSSecurityGroup.GroupId
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      DBParameterGroupName: !Ref DBParameterGroup
+      OptionGroupName: !Ref DBOptionGroup
+      MultiAZ: !Ref MultiAZ
+      PubliclyAccessible: false
+      StorageType: gp3
+      StorageEncrypted: true
+      KmsKeyId: !Ref RDSKMSKey
+      BackupRetentionPeriod: !Ref BackupRetentionPeriod
+      PreferredBackupWindow: !Ref PreferredBackupWindow
+      PreferredMaintenanceWindow: !Ref PreferredMaintenanceWindow
+      DeletionProtection: true
+      EnablePerformanceInsights: true
+      PerformanceInsightsRetentionPeriod: 7
+      PerformanceInsightsKMSKeyId: !Ref RDSKMSKey
+      MonitoringInterval: 60
+      MonitoringRoleArn: !GetAtt RDSMonitoringRole.Arn
+      CopyTagsToSnapshot: true
+      EnableCloudwatchLogsExports:
+        - 'postgresql'
+        - 'upgrade'
+      AutoMinorVersionUpgrade: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-hoop-postgres"
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # IAM Role for Enhanced Monitoring
+  RDSMonitoringRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: monitoring.rds.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - 'arn:aws:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole'
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-rds-monitoring-role"
+        - Key: Environment
+          Value: !Ref Environment
+
+Outputs:
+  RDSInstanceId:
+    Description: RDS Instance ID
+    Value: !Ref RDSInstance
+    Export:
+      Name: !Sub "${Environment}-rds-instance-id"
+
+  RDSHostname:
+    Description: RDS Endpoint Address
+    Value: !GetAtt RDSInstance.Endpoint.Address
+    Export:
+      Name: !Sub "${Environment}-rds-endpoint-address"
+
+  RDSPort:
+    Description: RDS Endpoint Port
+    Value: !GetAtt RDSInstance.Endpoint.Port
+    Export:
+      Name: !Sub "${Environment}-rds-endpoint-port"
+
+  RDSSecurityGroupId:
+    Description: RDS Security Group ID
+    Value: !GetAtt RDSSecurityGroup.GroupId
+    Export:
+      Name: !Sub "${Environment}-rds-security-group-id"
+
+  RDSSecretArn:
+    Description: ARN of the RDS credentials secret
+    Value: !Ref DBSecret
+    Export:
+      Name: !Sub "${Environment}-rds-secret-arn"
+
+  RDSKMSKeyArn:
+    Description: ARN of the KMS key used for RDS encryption
+    Value: !GetAtt RDSKMSKey.Arn
+    Export:
+      Name: !Sub "${Environment}-rds-kms-key-arn"
+  RDSSecretArn:
+    Value: !Ref DBSecret

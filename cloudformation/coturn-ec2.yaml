@@ -1,0 +1,117 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: EC2 Instance for Coturn Server (STUN/TURN)
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+
+  VpcId:
+    Type: String
+
+  PublicSubnets:
+    Type: CommaDelimitedList
+
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Name of an existing EC2 KeyPair for SSH access
+
+Resources:
+  #
+  # Security Group for Coturn
+  #
+  CoturnSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Coturn Server SG
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: udp
+          FromPort: 3478
+          ToPort: 3478
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 3478
+          ToPort: 3478
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: udp
+          FromPort: 49152
+          ToPort: 65535
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 49152
+          ToPort: 65535
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-coturn-sg"
+
+  #
+  # IAM Role for EC2 (optional: CloudWatch logging)
+  #
+  CoturnInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+
+  CoturnInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref CoturnInstanceRole
+      InstanceProfileName: !Sub "${Environment}-coturn-profile"
+
+  #
+  # EC2 Instance
+  #
+  CoturnInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.medium
+      KeyName: !Ref KeyName
+      ImageId: ami-0dc2d3e4c0f9ebd18  # Amazon Linux 2 (update region-specific)
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: true
+          DeviceIndex: 0
+          SubnetId: !Select [0, !Ref PublicSubnets]
+          GroupSet:
+            - !Ref CoturnSecurityGroup
+      IamInstanceProfile: !Ref CoturnInstanceProfile
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-coturn"
+
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          amazon-linux-extras enable epel
+          yum install -y coturn
+          # Configure Coturn
+          echo "listening-port=3478" >> /etc/turnserver.conf
+          echo "fingerprint" >> /etc/turnserver.conf
+          echo "lt-cred-mech" >> /etc/turnserver.conf
+          echo "realm=${Environment}.hoop.com" >> /etc/turnserver.conf
+          echo "user=hoopuser:hooppassword" >> /etc/turnserver.conf
+          echo "cert=/etc/ssl/certs/ssl-cert-snakeoil.pem" >> /etc/turnserver.conf
+          echo "pkey=/etc/ssl/private/ssl-cert-snakeoil.key" >> /etc/turnserver.conf
+          systemctl enable coturn
+          systemctl start coturn
+
+Outputs:
+  CoturnPublicIP:
+    Value: !GetAtt CoturnInstance.PublicIp
+  CoturnSecurityGroupId:
+    Value: !Ref CoturnSecurityGroup

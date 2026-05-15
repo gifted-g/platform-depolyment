@@ -1,0 +1,39 @@
+[
+  {
+    "ParameterKey": "Environment",
+    "ParameterValue": "prod"
+  },
+  {
+    "ParameterKey": "ECRAccountId",
+    "ParameterValue": "434909725294"
+  },
+  {
+    "ParameterKey": "AWSRegion",
+    "ParameterValue": "us-east-1"
+  },
+  {
+    "ParameterKey": "DBUsername",
+    "ParameterValue": "postgres"
+  },
+  {
+    "ParameterKey": "DBPassword",
+    "ParameterValue": "Abolarinwa1412@"
+  },
+  {
+    "ParameterKey": "DocumentDBUsername",
+    "ParameterValue": "admin"
+  },
+  {
+    "ParameterKey": "DocumentDBPassword",
+    "ParameterValue": "Abolarinwa1412@"
+  },
+  {
+    "ParameterKey": "EC2KeyPairName",
+    "ParameterValue": "hoop-prod-keypair"
+  },
+  {
+    "ParameterKey": "SSLCertificateArn",
+    "ParameterValue": ""
+  }
+]
+

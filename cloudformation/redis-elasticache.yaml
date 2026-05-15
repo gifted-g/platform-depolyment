@@ -1,0 +1,135 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: Redis ElastiCache Replication Group for Hoop Microservices (Production)
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [prod, staging]
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+
+  PrivateSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+
+  ECSServiceSecurityGroupExportName:
+    Type: String
+    Default: !Sub "${Environment}-ecs-service-sg-id"
+    Description: Export name to import ECS Service Security Group ID from master stack
+
+  CacheNodeType:
+    Type: String
+    Default: cache.r6g.large
+    AllowedValues:
+      - cache.t4g.small
+      - cache.t4g.medium
+      - cache.r6g.large
+      - cache.r6g.xlarge
+    Description: Cache node type for production
+
+  NumNodeGroups:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 4
+    Description: Number of node groups (shards)
+
+  ReplicasPerNodeGroup:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    MaxValue: 5
+    Description: Number of replicas per node group
+
+Resources:
+  #
+  # Security Group for Redis
+  #
+  RedisSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow Redis only from ECS Tasks
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          SourceSecurityGroupId: !ImportValue
+            'Fn::Sub': '${ECSServiceSecurityGroupExportName}'
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-redis-sg"
+        - Key: Environment
+          Value: !Ref Environment
+
+  #
+  # Subnet Group
+  #
+  RedisSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      Description: Private subnets for Redis
+      SubnetIds: !Ref PrivateSubnets
+      CacheSubnetGroupName: !Sub "${Environment}-redis-subnet-group"
+
+  #
+  # Parameter Group
+  #
+  RedisParameterGroup:
+    Type: AWS::ElastiCache::ParameterGroup
+    Properties:
+      Description: Redis Parameter Group
+      Family: redis7
+      Parameters:
+        maxmemory-policy: allkeys-lru
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-redis-params"
+
+  # Secret for AUTH token
+  RedisAuthSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${Environment}/redis/auth"
+      Description: Redis AUTH token
+      GenerateSecretString:
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  # Replication Group (Multi-AZ, encryption enabled)
+  RedisReplicationGroup:
+    Type: AWS::ElastiCache::ReplicationGroup
+    Properties:
+      ReplicationGroupDescription: !Sub "${Environment} Redis"
+      Engine: redis
+      EngineVersion: "7.0"
+      CacheNodeType: !Ref CacheNodeType
+      AutomaticFailoverEnabled: true
+      MultiAZEnabled: true
+      NumNodeGroups: !Ref NumNodeGroups
+      ReplicasPerNodeGroup: !Ref ReplicasPerNodeGroup
+      TransitEncryptionEnabled: true
+      AtRestEncryptionEnabled: true
+      AuthToken: !Sub "{{resolve:secretsmanager:${RedisAuthSecret}::password}}"
+      SecurityGroupIds:
+        - !Ref RedisSecurityGroup
+      CacheSubnetGroupName: !Ref RedisSubnetGroup
+      CacheParameterGroupName: !Ref RedisParameterGroup
+      AutoMinorVersionUpgrade: true
+      PreferredMaintenanceWindow: sun:05:00-sun:06:00
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-redis"
+        - Key: Environment
+          Value: !Ref Environment
+
+Outputs:
+  RedisPrimaryEndpoint:
+    Value: !GetAtt RedisReplicationGroup.PrimaryEndPoint.Address
+  RedisReaderEndpoint:
+    Value: !GetAtt RedisReplicationGroup.ReaderEndPoint.Address
+  RedisPort:
+    Value: !GetAtt RedisReplicationGroup.PrimaryEndPoint.Port
+  RedisSecurityGroupId:
+    Value: !Ref RedisSecurityGroup

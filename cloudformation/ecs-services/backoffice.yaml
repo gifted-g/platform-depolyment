@@ -1,0 +1,261 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Backoffice Service ECS Deployment
+
+# ============================================================================
+# PART 11: SERVICE - BACKOFFICE
+# ============================================================================
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    Description: Environment name
+  
+  ECRAccountId:
+    Type: String
+    Default: 434909725294
+    Description: AWS Account ID for ECR
+  
+  AWSRegion:
+    Type: String
+    Default: us-east-1
+    Description: AWS Region
+  
+  ClusterArn:
+    Type: String
+    Description: ECS Cluster ARN
+  
+  ClusterName:
+    Type: String
+    Description: ECS Cluster Name
+  
+  ExecutionRoleArn:
+    Type: String
+    Description: ECS Task Execution Role ARN
+  
+  TaskRoleArn:
+    Type: String
+    Description: ECS Task Role ARN
+  
+  AutoScalingRoleArn:
+    Type: String
+    Description: ECS Auto Scaling Role ARN
+  
+  LogGroupName:
+    Type: String
+    Description: CloudWatch Log Group Name
+  
+  VpcId:
+    Type: String
+    Description: VPC ID
+  
+  PrivateSubnets:
+    Type: CommaDelimitedList
+    Description: Private subnet IDs
+  
+  ECSServiceSecurityGroupId:
+    Type: String
+    Description: ECS Service Security Group ID
+  
+  LoadBalancerArn:
+    Type: String
+    Description: Application Load Balancer ARN
+  
+  MainListenerArn:
+    Type: String
+    Description: Main ALB Listener ARN (HTTP or HTTPS)
+  
+  RDSSecretArn:
+    Type: String
+    Description: RDS Secret ARN from Secrets Manager
+  
+  RDSHostname:
+    Type: String
+    Description: RDS PostgreSQL endpoint hostname
+  
+  RedisEndpoint:
+    Type: String
+    Description: Redis ElastiCache endpoint
+
+Resources:
+  BackofficeTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${Environment}-backoffice-tg"
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8180
+      VpcId: !Ref VpcId
+      HealthCheckPath: /actuator/health
+      HealthCheckProtocol: HTTP
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: 200
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-backoffice-tg"
+        - Key: Service
+          Value: backoffice
+
+  BackofficeListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref MainListenerArn
+      Priority: 20
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /backoffice/*
+              - /api/backoffice/*
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BackofficeTargetGroup
+
+  BackofficeTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${Environment}-backoffice"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: "512"
+      Memory: "1024"
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      TaskRoleArn: !Ref TaskRoleArn
+      ContainerDefinitions:
+        - Name: backoffice
+          Image: !Sub "${ECRAccountId}.dkr.ecr.${AWSRegion}.amazonaws.com/hoop/backoffice-service:latest"
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8180
+              Protocol: tcp
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroupName
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: backoffice
+          Environment:
+            - Name: SPRING_PROFILES_ACTIVE
+              Value: prod
+            - Name: SERVER_PORT
+              Value: "8180"
+            - Name: REDIS_HOST
+              Value: !Ref RedisEndpoint
+            - Name: SPRING_DATASOURCE_URL
+              Value: !Sub "jdbc:postgresql://${RDSHostname}:5432/thriftdb"
+          Secrets:
+            - Name: SPRING_DATASOURCE_USERNAME
+              ValueFrom: !Sub "${RDSSecretArn}:username::"
+            - Name: SPRING_DATASOURCE_PASSWORD
+              ValueFrom: !Sub "${RDSSecretArn}:password::"
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - "curl -f http://localhost:8180/actuator/health || exit 1"
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 60
+
+  BackofficeService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "${Environment}-backoffice"
+      Cluster: !Ref ClusterArn
+      TaskDefinition: !Ref BackofficeTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 2
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref PrivateSubnets
+          SecurityGroups:
+            - !Ref ECSServiceSecurityGroupId
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - ContainerName: backoffice
+          ContainerPort: 8180
+          TargetGroupArn: !Ref BackofficeTargetGroup
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MaximumPercent: 200
+        MinimumHealthyPercent: 100
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-backoffice"
+        - Key: Environment
+          Value: !Ref Environment
+
+  BackofficeScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 6
+      MinCapacity: 1
+      ResourceId: !Sub "service/${ClusterName}/${BackofficeService.Name}"
+      RoleARN: !Ref AutoScalingRoleArn
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  BackofficeCPUScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${Environment}-backoffice-cpu-scaling"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref BackofficeScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 70.0
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  BackofficeMemoryScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${Environment}-backoffice-memory-scaling"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref BackofficeScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 80.0
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageMemoryUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  # Free uptime check: alarm when no tasks are running
+  BackofficeDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Environment}-backoffice-down"
+      AlarmDescription: Service has no running tasks
+      Namespace: AWS/ECS
+      MetricName: RunningTaskCount
+      Dimensions:
+        - Name: ClusterName
+          Value: !Ref ClusterName
+        - Name: ServiceName
+          Value: !GetAtt BackofficeService.Name
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+
+Outputs:
+  TargetGroupArn:
+    Description: ALB Target Group ARN
+    Value: !Ref BackofficeTargetGroup
+    Export:
+      Name: !Sub "${Environment}-backoffice-tg-arn"
+  
+  ServiceName:
+    Description: ECS Service Name
+    Value: !GetAtt BackofficeService.Name

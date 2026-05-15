@@ -1,0 +1,333 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Chat Notification Service ECS Deployment
+
+# ============================================================================
+# PART 14: SERVICE - CHAT-NOTIFICATION
+# ============================================================================
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    Description: Environment name
+  
+  ECRAccountId:
+    Type: String
+    Default: 434909725294
+    Description: AWS Account ID for ECR
+  
+  AWSRegion:
+    Type: String
+    Default: us-east-1
+    Description: AWS Region
+  
+  ClusterArn:
+    Type: String
+    Description: ECS Cluster ARN
+  
+  ClusterName:
+    Type: String
+    Description: ECS Cluster Name
+  
+  ExecutionRoleArn:
+    Type: String
+    Description: ECS Task Execution Role ARN
+  
+  TaskRoleArn:
+    Type: String
+    Description: ECS Task Role ARN
+  
+  AutoScalingRoleArn:
+    Type: String
+    Description: ECS Auto Scaling Role ARN
+  
+  LogGroupName:
+    Type: String
+    Description: CloudWatch Log Group Name
+  
+  VpcId:
+    Type: String
+    Description: VPC ID
+  
+  PrivateSubnets:
+    Type: CommaDelimitedList
+    Description: Private subnet IDs
+  
+  ECSServiceSecurityGroupId:
+    Type: String
+    Description: ECS Service Security Group ID
+  
+  LoadBalancerArn:
+    Type: String
+    Description: Application Load Balancer ARN
+  
+  MainListenerArn:
+    Type: String
+    Description: Main ALB Listener ARN (HTTP or HTTPS)
+  
+  DocumentDBSecretArn:
+    Type: String
+    Description: DocumentDB Secret ARN from Secrets Manager
+  
+  DocumentDBEndpoint:
+    Type: String
+    Description: DocumentDB cluster endpoint
+  
+  RedisEndpoint:
+    Type: String
+    Description: Redis ElastiCache endpoint
+  
+  LoadBalancerDNS:
+    Type: String
+    Description: ALB DNS name for service URLs
+
+  # Optional: Apple APNs for VoIP/CallKit – store .p8 file *contents* in Secrets Manager
+  ApnsP8SecretArn:
+    Type: String
+    Default: ""
+    Description: "(Optional) Secrets Manager ARN for APNs .p8 key. Create secret with raw .p8 file text. Empty = skip VoIP push."
+  ApnsKeyId:
+    Type: String
+    Default: "H2MVQTD5NX"
+    Description: "APNs Key ID (from Apple Developer)"
+  ApnsTeamId:
+    Type: String
+    Default: "F7DJ7H4B5V"
+    Description: "APNs Team ID"
+  ApnsProduction:
+    Type: String
+    Default: "false"
+    Description: "Use production APNs (true) or sandbox (false)"
+
+  # App auth & push (required for production)
+  JwtSecretArn:
+    Type: String
+    Default: ""
+    Description: "Secrets Manager ARN for JWT secret (single value = base64 secret). Required for auth."
+  OneSignalAppId:
+    Type: String
+    Default: ""
+    Description: "(Optional) OneSignal App ID for push notifications"
+  OneSignalApiKey:
+    Type: String
+    Default: ""
+    Description: "(Optional) OneSignal API Key for push notifications"
+  AllowedOrigins:
+    Type: String
+    Default: "https://app.hoop.africa,https://hoop.africa,https://fe.hoop.africa,https://box.hoop.africa"
+    Description: "Comma-separated CORS origins"
+
+Conditions:
+  HasApnsP8Secret: !Not [!Equals [!Ref ApnsP8SecretArn, ""]]
+  HasJwtSecret: !Not [!Equals [!Ref JwtSecretArn, ""]]
+
+Resources:
+  ChatNotificationTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${Environment}-chat-notification-tg"
+      TargetType: ip
+      Protocol: HTTP
+      Port: 3105
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health
+      HealthCheckProtocol: HTTP
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: 200
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-chat-notification-tg"
+        - Key: Service
+          Value: chat-notification
+
+  ChatNotificationListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref MainListenerArn
+      Priority: 50
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /chat/*
+              - /api/chat/*
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref ChatNotificationTargetGroup
+
+  ChatNotificationTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${Environment}-chat-notification"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: "1024"
+      Memory: "2048"
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      TaskRoleArn: !Ref TaskRoleArn
+      ContainerDefinitions:
+        - Name: chat-notification
+          Image: !Sub "${ECRAccountId}.dkr.ecr.${AWSRegion}.amazonaws.com/hoop/chat-notification-service:latest"
+          Essential: true
+          PortMappings:
+            - ContainerPort: 3105
+              Protocol: tcp
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroupName
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: chat-notification
+          Environment:
+            - Name: NODE_ENV
+              Value: production
+            - Name: PORT
+              Value: "3105"
+            - Name: REDIS_URL
+              Value: !Sub "redis://${RedisEndpoint}:6379"
+            - Name: GROUP_COMMUNITY_SERVICE_URL
+              Value: !Sub "http://${LoadBalancerDNS}/group"
+            - Name: MONGODB_HOST
+              Value: !Ref DocumentDBEndpoint
+            - Name: MONGODB_PORT
+              Value: "27017"
+            - Name: MONGODB_DBNAME
+              Value: "thriftdb"
+            - Name: APNS_KEY_ID
+              Value: !Ref ApnsKeyId
+            - Name: APNS_TEAM_ID
+              Value: !Ref ApnsTeamId
+            - Name: APNS_PRODUCTION
+              Value: !Ref ApnsProduction
+            - Name: ONESIGNAL_APP_ID
+              Value: !Ref OneSignalAppId
+            - Name: ONESIGNAL_API_KEY
+              Value: !Ref OneSignalApiKey
+            - Name: ALLOWED_ORIGINS
+              Value: !Ref AllowedOrigins
+          Secrets:
+            - Name: MONGODB_USERNAME
+              ValueFrom: !Sub "${DocumentDBSecretArn}:username::"
+            - Name: MONGODB_PASSWORD
+              ValueFrom: !Sub "${DocumentDBSecretArn}:password::"
+            - !If
+              - HasJwtSecret
+              - Name: JWT_SECRET
+                ValueFrom: !Ref JwtSecretArn
+              - !Ref "AWS::NoValue"
+            - !If
+              - HasApnsP8Secret
+              - Name: APNS_P8_KEY_CONTENT
+                ValueFrom: !Ref ApnsP8SecretArn
+              - !Ref "AWS::NoValue"
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - "curl -f http://localhost:3105/health || exit 1"
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 60
+
+  ChatNotificationService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "${Environment}-chat-notification"
+      Cluster: !Ref ClusterArn
+      TaskDefinition: !Ref ChatNotificationTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 2
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref PrivateSubnets
+          SecurityGroups:
+            - !Ref ECSServiceSecurityGroupId
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - ContainerName: chat-notification
+          ContainerPort: 3105
+          TargetGroupArn: !Ref ChatNotificationTargetGroup
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MaximumPercent: 200
+        MinimumHealthyPercent: 100
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-chat-notification"
+        - Key: Environment
+          Value: !Ref Environment
+
+  ChatNotificationScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 6
+      MinCapacity: 1
+      ResourceId: !Sub "service/${ClusterName}/${ChatNotificationService.Name}"
+      RoleARN: !Ref AutoScalingRoleArn
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  ChatNotificationCPUScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${Environment}-chat-notification-cpu-scaling"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ChatNotificationScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 70.0
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  ChatNotificationMemoryScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${Environment}-chat-notification-memory-scaling"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ChatNotificationScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 80.0
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageMemoryUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  # Free uptime check: alarm when no tasks are running (no extra cost; add AlarmActions/SNS for email)
+  ChatNotificationDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Environment}-chat-notification-down"
+      AlarmDescription: Service has no running tasks
+      Namespace: AWS/ECS
+      MetricName: RunningTaskCount
+      Dimensions:
+        - Name: ClusterName
+          Value: !Ref ClusterName
+        - Name: ServiceName
+          Value: !GetAtt ChatNotificationService.Name
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+
+Outputs:
+  TargetGroupArn:
+    Description: ALB Target Group ARN
+    Value: !Ref ChatNotificationTargetGroup
+    Export:
+      Name: !Sub "${Environment}-chat-notification-tg-arn"
+  
+  ServiceName:
+    Description: ECS Service Name
+    Value: !GetAtt ChatNotificationService.Name

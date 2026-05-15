@@ -1,0 +1,267 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Group Community Service ECS Deployment
+
+# ============================================================================
+# PART 13: SERVICE - GROUP-COMMUNITY
+# ============================================================================
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    Description: Environment name
+  
+  ECRAccountId:
+    Type: String
+    Default: 434909725294
+    Description: AWS Account ID for ECR
+  
+  AWSRegion:
+    Type: String
+    Default: us-east-1
+    Description: AWS Region
+  
+  ClusterArn:
+    Type: String
+    Description: ECS Cluster ARN
+  
+  ClusterName:
+    Type: String
+    Description: ECS Cluster Name
+  
+  ExecutionRoleArn:
+    Type: String
+    Description: ECS Task Execution Role ARN
+  
+  TaskRoleArn:
+    Type: String
+    Description: ECS Task Role ARN
+  
+  AutoScalingRoleArn:
+    Type: String
+    Description: ECS Auto Scaling Role ARN
+  
+  LogGroupName:
+    Type: String
+    Description: CloudWatch Log Group Name
+  
+  VpcId:
+    Type: String
+    Description: VPC ID
+  
+  PrivateSubnets:
+    Type: CommaDelimitedList
+    Description: Private subnet IDs
+  
+  ECSServiceSecurityGroupId:
+    Type: String
+    Description: ECS Service Security Group ID
+  
+  LoadBalancerArn:
+    Type: String
+    Description: Application Load Balancer ARN
+  
+  MainListenerArn:
+    Type: String
+    Description: Main ALB Listener ARN (HTTP or HTTPS)
+  
+  RDSSecretArn:
+    Type: String
+    Description: RDS Secret ARN from Secrets Manager
+  
+  RDSHostname:
+    Type: String
+    Description: RDS PostgreSQL endpoint hostname
+  
+  RedisEndpoint:
+    Type: String
+    Description: Redis ElastiCache endpoint
+  
+  LoadBalancerDNS:
+    Type: String
+    Description: ALB DNS name for webhook URL
+
+Resources:
+  GroupCommunityTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${Environment}-group-community-tg"
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8081
+      VpcId: !Ref VpcId
+      HealthCheckPath: /actuator/health
+      HealthCheckProtocol: HTTP
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: 200
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-group-community-tg"
+        - Key: Service
+          Value: group-community
+
+  GroupCommunityListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref MainListenerArn
+      Priority: 40
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /group/*
+              - /api/group/*
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref GroupCommunityTargetGroup
+
+  GroupCommunityTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${Environment}-group-community"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: "512"
+      Memory: "1024"
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      TaskRoleArn: !Ref TaskRoleArn
+      ContainerDefinitions:
+        - Name: group-community
+          Image: !Sub "${ECRAccountId}.dkr.ecr.${AWSRegion}.amazonaws.com/hoop/group-community-service:latest"
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8081
+              Protocol: tcp
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroupName
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: group-community
+          Environment:
+            - Name: SPRING_PROFILES_ACTIVE
+              Value: prod
+            - Name: SERVER_PORT
+              Value: "8081"
+            - Name: REDIS_HOST
+              Value: !Ref RedisEndpoint
+            - Name: WEBHOOK_URL
+              Value: !Sub "http://${LoadBalancerDNS}/chat/api/webhooks/incoming"
+            - Name: SPRING_DATASOURCE_URL
+              Value: !Sub "jdbc:postgresql://${RDSHostname}:5432/thriftdb"
+          Secrets:
+            - Name: SPRING_DATASOURCE_USERNAME
+              ValueFrom: !Sub "${RDSSecretArn}:username::"
+            - Name: SPRING_DATASOURCE_PASSWORD
+              ValueFrom: !Sub "${RDSSecretArn}:password::"
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - "curl -f http://localhost:8081/actuator/health || exit 1"
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 60
+
+  GroupCommunityService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "${Environment}-group-community"
+      Cluster: !Ref ClusterArn
+      TaskDefinition: !Ref GroupCommunityTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 2
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref PrivateSubnets
+          SecurityGroups:
+            - !Ref ECSServiceSecurityGroupId
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - ContainerName: group-community
+          ContainerPort: 8081
+          TargetGroupArn: !Ref GroupCommunityTargetGroup
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MaximumPercent: 200
+        MinimumHealthyPercent: 100
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-group-community"
+        - Key: Environment
+          Value: !Ref Environment
+
+  GroupCommunityScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 6
+      MinCapacity: 1
+      ResourceId: !Sub "service/${ClusterName}/${GroupCommunityService.Name}"
+      RoleARN: !Ref AutoScalingRoleArn
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  GroupCommunityCPUScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${Environment}-group-community-cpu-scaling"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref GroupCommunityScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 70.0
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  GroupCommunityMemoryScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${Environment}-group-community-memory-scaling"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref GroupCommunityScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 80.0
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageMemoryUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  # Free uptime check: alarm when no tasks are running
+  GroupCommunityDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Environment}-group-community-down"
+      AlarmDescription: Service has no running tasks
+      Namespace: AWS/ECS
+      MetricName: RunningTaskCount
+      Dimensions:
+        - Name: ClusterName
+          Value: !Ref ClusterName
+        - Name: ServiceName
+          Value: !GetAtt GroupCommunityService.Name
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+
+Outputs:
+  TargetGroupArn:
+    Description: ALB Target Group ARN
+    Value: !Ref GroupCommunityTargetGroup
+    Export:
+      Name: !Sub "${Environment}-group-community-tg-arn"
+  
+  ServiceName:
+    Description: ECS Service Name
+    Value: !GetAtt GroupCommunityService.Name

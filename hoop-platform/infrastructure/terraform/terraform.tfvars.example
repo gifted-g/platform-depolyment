@@ -1,0 +1,8 @@
+cloud_provider     = "hetzner"
+environment        = "production"
+instance_type      = "cx21"
+domain_name        = "hoop-platform.com"
+hetzner_api_token  = "your-hetzner-api-token"
+cloudflare_email   = "admin@example.com"
+cloudflare_api_token = "your-cloudflare-token"
+ssh_public_key     = "ssh-rsa AAAAB3..."

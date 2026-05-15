@@ -1,0 +1,208 @@
+version: '3.9'
+
+networks:
+  frontend:
+    driver: overlay
+  backend:
+    driver: overlay
+    internal: true
+  database:
+    driver: overlay
+    internal: true
+
+volumes:
+  postgres_data:
+  redis_data:
+  traefik_data:
+  prometheus_data:
+  grafana_data:
+
+services:
+  traefik:
+    image: traefik:v3.0
+    command:
+      - "--providers.docker.swarmMode=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.websecure.address=:443"
+      - "--certificatesresolvers.letsencrypt.acme.tlschallenge=true"
+      - "--certificatesresolvers.letsencrypt.acme.email=${LETSENCRYPT_EMAIL}"
+      - "--certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock:ro"
+      - traefik_data:/letsencrypt
+    networks:
+      - frontend
+    deploy:
+      mode: global
+      placement:
+        constraints:
+          - node.role == manager
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: hoop_${ENVIRONMENT}
+      POSTGRES_USER: hoop_user
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - database
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hoop_user"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      mode: replicated
+      replicas: 1
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --requirepass ${REDIS_PASSWORD} --appendonly yes
+    volumes:
+      - redis_data:/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      mode: replicated
+      replicas: 1
+
+  auth-user-service:
+    image: ${REGISTRY}/hoop-auth-user:${TAG}
+    environment:
+      SPRING_PROFILES_ACTIVE: ${ENVIRONMENT}
+      DB_HOST: postgres
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    networks:
+      - backend
+      - database
+    depends_on:
+      - postgres
+      - redis
+    deploy:
+      mode: replicated
+      replicas: 2
+      labels:
+        - "traefik.enable=true"
+        - "traefik.http.routers.auth.rule=Host(`api.${DOMAIN}`) && PathPrefix(`/auth`)"
+        - "traefik.http.services.auth.loadbalancer.server.port=8080"
+
+  wallet-payment-service:
+    image: ${REGISTRY}/hoop-wallet:${TAG}
+    environment:
+      NODE_ENV: ${ENVIRONMENT}
+      DB_HOST: postgres
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+    networks:
+      - backend
+      - database
+    depends_on:
+      - postgres
+    deploy:
+      mode: replicated
+      replicas: 2
+      labels:
+        - "traefik.enable=true"
+        - "traefik.http.routers.wallet.rule=Host(`api.${DOMAIN}`) && PathPrefix(`/wallet`)"
+
+  group-community-service:
+    image: ${REGISTRY}/hoop-group:${TAG}
+    environment:
+      NODE_ENV: ${ENVIRONMENT}
+      DB_HOST: postgres
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+    networks:
+      - backend
+      - database
+    deploy:
+      mode: replicated
+      replicas: 2
+      labels:
+        - "traefik.enable=true"
+        - "traefik.http.routers.group.rule=Host(`api.${DOMAIN}`) && PathPrefix(`/group`)"
+
+  chat-notification-service:
+    image: ${REGISTRY}/hoop-chat:${TAG}
+    environment:
+      NODE_ENV: ${ENVIRONMENT}
+      DB_HOST: postgres
+    networks:
+      - backend
+      - database
+    deploy:
+      mode: replicated
+      replicas: 2
+      labels:
+        - "traefik.enable=true"
+        - "traefik.http.routers.chat.rule=Host(`chat.${DOMAIN}`)"
+
+  backoffice-service:
+    image: ${REGISTRY}/hoop-backoffice:${TAG}
+    environment:
+      NODE_ENV: ${ENVIRONMENT}
+      DB_HOST: postgres
+    networks:
+      - backend
+      - database
+    deploy:
+      mode: replicated
+      replicas: 1
+      labels:
+        - "traefik.enable=true"
+        - "traefik.http.routers.backoffice.rule=Host(`admin.${DOMAIN}`)"
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - prometheus_data:/prometheus
+    networks:
+      - backend
+    deploy:
+      mode: replicated
+      replicas: 1
+      labels:
+        - "traefik.enable=true"
+        - "traefik.http.routers.prometheus.rule=Host(`metrics.${DOMAIN}`)"
+
+  grafana:
+    image: grafana/grafana:latest
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD}
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      - backend
+    deploy:
+      mode: replicated
+      replicas: 1
+      labels:
+        - "traefik.enable=true"
+        - "traefik.http.routers.grafana.rule=Host(`grafana.${DOMAIN}`)"
+
+  uptime-kuma:
+    image: louislam/uptime-kuma:latest
+    volumes:
+      - ./services/uptime-kuma/data:/app/data
+    networks:
+      - frontend
+    deploy:
+      mode: replicated
+      replicas: 1
+      labels:
+        - "traefik.enable=true"
+        - "traefik.http.routers.kuma.rule=Host(`status.${DOMAIN}`)"

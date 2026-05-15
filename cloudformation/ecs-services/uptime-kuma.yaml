@@ -1,0 +1,201 @@
+AWSTemplateFormatVersion: '2010-09-09'
+# Optional stack. Uptime = free CloudWatch alarms in each ECS service. Deploy only if you want Kuma UI.
+Description: Uptime Kuma Monitoring Service ECS Deployment (optional)
+
+# ============================================================================
+# PART 15: UPTIME KUMA (OPTIONAL)
+# ============================================================================
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    Description: Environment name
+  
+  # Imported from master stack
+  ClusterArn:
+    Type: String
+    Description: ECS Cluster ARN
+  
+  ClusterName:
+    Type: String
+    Description: ECS Cluster Name
+  
+  ExecutionRoleArn:
+    Type: String
+    Description: ECS Task Execution Role ARN
+  
+  TaskRoleArn:
+    Type: String
+    Description: ECS Task Role ARN
+  
+  AutoScalingRoleArn:
+    Type: String
+    Description: ECS Auto Scaling Role ARN
+  
+  LogGroupName:
+    Type: String
+    Description: CloudWatch Log Group Name
+  
+  VpcId:
+    Type: String
+    Description: VPC ID
+  
+  PrivateSubnets:
+    Type: CommaDelimitedList
+    Description: Private subnet IDs
+  
+  ECSServiceSecurityGroupId:
+    Type: String
+    Description: ECS Service Security Group ID
+  
+  LoadBalancerArn:
+    Type: String
+    Description: Application Load Balancer ARN
+  
+  MainListenerArn:
+    Type: String
+    Description: Main ALB Listener ARN (HTTP or HTTPS)
+
+Resources:
+  # ALB Target Group
+  UptimeKumaTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${Environment}-uptime-kuma-tg"
+      TargetType: ip
+      Protocol: HTTP
+      Port: 3001
+      VpcId: !Ref VpcId
+      HealthCheckPath: /
+      HealthCheckProtocol: HTTP
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: 200
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-uptime-kuma-tg"
+        - Key: Service
+          Value: uptime-kuma
+
+  # ALB Listener Rule
+  UptimeKumaListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref MainListenerArn
+      Priority: 100
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /monitoring/*
+              - /uptime/*
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref UptimeKumaTargetGroup
+
+  # ECS Task Definition
+  UptimeKumaTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${Environment}-uptime-kuma"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: "256"
+      Memory: "512"
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      TaskRoleArn: !Ref TaskRoleArn
+      ContainerDefinitions:
+        - Name: uptime-kuma
+          Image: louislam/uptime-kuma:latest
+          Essential: true
+          PortMappings:
+            - ContainerPort: 3001
+              Protocol: tcp
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroupName
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: uptime-kuma
+          Environment:
+            - Name: UPTIME_KUMA_PORT
+              Value: "3001"
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - "wget --no-verbose --tries=1 --spider http://localhost:3001 || exit 1"
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 60
+
+  # ECS Service
+  UptimeKumaService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "${Environment}-uptime-kuma"
+      Cluster: !Ref ClusterArn
+      TaskDefinition: !Ref UptimeKumaTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 1
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref PrivateSubnets
+          SecurityGroups:
+            - !Ref ECSServiceSecurityGroupId
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - ContainerName: uptime-kuma
+          ContainerPort: 3001
+          TargetGroupArn: !Ref UptimeKumaTargetGroup
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MaximumPercent: 200
+        MinimumHealthyPercent: 100
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-uptime-kuma"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Auto Scaling Target (min 1, max 2 for monitoring)
+  UptimeKumaScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 2
+      MinCapacity: 1
+      ResourceId: !Sub "service/${ClusterName}/${UptimeKumaService.Name}"
+      RoleARN: !Ref AutoScalingRoleArn
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  # CPU-based Auto Scaling Policy
+  UptimeKumaCPUScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${Environment}-uptime-kuma-cpu-scaling"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref UptimeKumaScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 70.0
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+Outputs:
+  TargetGroupArn:
+    Description: ALB Target Group ARN
+    Value: !Ref UptimeKumaTargetGroup
+    Export:
+      Name: !Sub "${Environment}-uptime-kuma-tg-arn"
+  
+  ServiceName:
+    Description: ECS Service Name
+    Value: !GetAtt UptimeKumaService.Name
+

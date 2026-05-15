@@ -1,0 +1,269 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Wallet Payment Service ECS Deployment
+
+# ============================================================================
+# PART 10: SERVICE - WALLET-PAYMENT
+# ============================================================================
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    Description: Environment name
+  
+  ECRAccountId:
+    Type: String
+    Default: 434909725294
+    Description: AWS Account ID for ECR
+  
+  AWSRegion:
+    Type: String
+    Default: us-east-1
+    Description: AWS Region
+  
+  # Imported from master stack
+  ClusterArn:
+    Type: String
+    Description: ECS Cluster ARN
+  
+  ClusterName:
+    Type: String
+    Description: ECS Cluster Name
+  
+  ExecutionRoleArn:
+    Type: String
+    Description: ECS Task Execution Role ARN
+  
+  TaskRoleArn:
+    Type: String
+    Description: ECS Task Role ARN
+  
+  AutoScalingRoleArn:
+    Type: String
+    Description: ECS Auto Scaling Role ARN
+  
+  LogGroupName:
+    Type: String
+    Description: CloudWatch Log Group Name
+  
+  VpcId:
+    Type: String
+    Description: VPC ID
+  
+  PrivateSubnets:
+    Type: CommaDelimitedList
+    Description: Private subnet IDs
+  
+  ECSServiceSecurityGroupId:
+    Type: String
+    Description: ECS Service Security Group ID
+  
+  LoadBalancerArn:
+    Type: String
+    Description: Application Load Balancer ARN
+  
+  MainListenerArn:
+    Type: String
+    Description: Main ALB Listener ARN (HTTP or HTTPS)
+  
+  RDSSecretArn:
+    Type: String
+    Description: RDS Secret ARN from Secrets Manager
+  
+  RDSHostname:
+    Type: String
+    Description: RDS PostgreSQL endpoint hostname
+  
+  RedisEndpoint:
+    Type: String
+    Description: Redis ElastiCache endpoint
+
+Resources:
+  # ALB Target Group
+  WalletPaymentTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${Environment}-wallet-payment-tg"
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8090
+      VpcId: !Ref VpcId
+      HealthCheckPath: /actuator/health
+      HealthCheckProtocol: HTTP
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: 200
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-wallet-payment-tg"
+        - Key: Service
+          Value: wallet-payment
+
+  # ALB Listener Rule
+  WalletPaymentListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref MainListenerArn
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values:
+              - /wallet/*
+              - /api/wallet/*
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref WalletPaymentTargetGroup
+
+  # ECS Task Definition
+  WalletPaymentTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${Environment}-wallet-payment"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: "512"
+      Memory: "1024"
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      TaskRoleArn: !Ref TaskRoleArn
+      ContainerDefinitions:
+        - Name: wallet-payment
+          Image: !Sub "${ECRAccountId}.dkr.ecr.${AWSRegion}.amazonaws.com/hoop/wallet-payment-service:latest"
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8090
+              Protocol: tcp
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroupName
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: wallet-payment
+          Environment:
+            - Name: SPRING_PROFILES_ACTIVE
+              Value: prod
+            - Name: SERVER_PORT
+              Value: "8090"
+            - Name: REDIS_HOST
+              Value: !Ref RedisEndpoint
+            - Name: SPRING_DATASOURCE_URL
+              Value: !Sub "jdbc:postgresql://${RDSHostname}:5432/thriftdb"
+          Secrets:
+            - Name: SPRING_DATASOURCE_USERNAME
+              ValueFrom: !Sub "${RDSSecretArn}:username::"
+            - Name: SPRING_DATASOURCE_PASSWORD
+              ValueFrom: !Sub "${RDSSecretArn}:password::"
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - "curl -f http://localhost:8090/actuator/health || exit 1"
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 60
+
+  # ECS Service
+  WalletPaymentService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "${Environment}-wallet-payment"
+      Cluster: !Ref ClusterArn
+      TaskDefinition: !Ref WalletPaymentTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 2
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref PrivateSubnets
+          SecurityGroups:
+            - !Ref ECSServiceSecurityGroupId
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - ContainerName: wallet-payment
+          ContainerPort: 8090
+          TargetGroupArn: !Ref WalletPaymentTargetGroup
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MaximumPercent: 200
+        MinimumHealthyPercent: 100
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-wallet-payment"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Auto Scaling Target
+  WalletPaymentScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: 6
+      MinCapacity: 1
+      ResourceId: !Sub "service/${ClusterName}/${WalletPaymentService.Name}"
+      RoleARN: !Ref AutoScalingRoleArn
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  # CPU-based Auto Scaling Policy
+  WalletPaymentCPUScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${Environment}-wallet-payment-cpu-scaling"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref WalletPaymentScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 70.0
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  # Memory-based Auto Scaling Policy
+  WalletPaymentMemoryScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${Environment}-wallet-payment-memory-scaling"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref WalletPaymentScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 80.0
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageMemoryUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  # Free uptime check: alarm when no tasks are running
+  WalletPaymentDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Environment}-wallet-payment-down"
+      AlarmDescription: Service has no running tasks
+      Namespace: AWS/ECS
+      MetricName: RunningTaskCount
+      Dimensions:
+        - Name: ClusterName
+          Value: !Ref ClusterName
+        - Name: ServiceName
+          Value: !GetAtt WalletPaymentService.Name
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+
+Outputs:
+  TargetGroupArn:
+    Description: ALB Target Group ARN
+    Value: !Ref WalletPaymentTargetGroup
+    Export:
+      Name: !Sub "${Environment}-wallet-payment-tg-arn"
+  
+  ServiceName:
+    Description: ECS Service Name
+    Value: !GetAtt WalletPaymentService.Name

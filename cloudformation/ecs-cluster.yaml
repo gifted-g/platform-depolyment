@@ -1,0 +1,200 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: Production ECS Fargate Cluster for microservices with enhanced security and monitoring
+
+Parameters:
+  ClusterName:
+    Type: String
+    Default: hoop-cluster
+    Description: Name of the ECS Cluster
+    AllowedPattern: '[a-zA-Z0-9-]+'
+    ConstraintDescription: Must contain only alphanumeric characters and hyphens
+  
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [prod, staging]
+    Description: Deployment environment (prod or staging)
+    
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC ID where the ECS cluster will be deployed
+    
+  PrivateSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: List of private subnet IDs for ECS tasks
+    
+  ContainerInsights:
+    Type: String
+    Default: enabled
+    AllowedValues: [enabled, disabled]
+    Description: Enable CloudWatch Container Insights for the cluster
+
+  KmsKeyId:
+    Type: String
+    Default: ''
+    Description: Optional KMS Key ID/ARN to encrypt CloudWatch Logs (leave empty to use default)
+
+Resources:
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Ref ClusterName
+      ClusterSettings:
+        - Name: containerInsights
+          Value: !Ref ContainerInsights
+      Configuration:
+        ExecuteCommandConfiguration:
+          Logging: DEFAULT_AND_OVERRIDE
+          LogConfiguration:
+            CloudWatchLogGroupName: !Ref ECSLogGroup
+            CloudWatchEncryptionEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  ECSExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Environment}-${AWS::StackName}-ecs-execution-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [ecs-tasks.amazonaws.com]
+            Action: ['sts:AssumeRole']
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: ECSExecutionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 'logs:CreateLogStream'
+                  - 'logs:PutLogEvents'
+                  - 'logs:CreateLogGroup'
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/${Environment}/*:*'
+              - Effect: Allow
+                Action:
+                  - 'ecr:GetAuthorizationToken'
+                  - 'ecr:BatchCheckLayerAvailability'
+                  - 'ecr:GetDownloadUrlForLayer'
+                  - 'ecr:BatchGetImage'
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - 'secretsmanager:GetSecretValue'
+                  - 'kms:Decrypt'
+                Resource: !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Environment}/*'
+
+  ECSLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${Environment}"
+      RetentionInDays: 90
+      KmsKeyId: !If [
+        HasCustomKmsKey,
+        !Ref KmsKeyId,
+        !Ref 'AWS::NoValue'
+      ]
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  ECSTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Environment}-${AWS::StackName}-ecs-task-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [ecs-tasks.amazonaws.com]
+            Action: ['sts:AssumeRole']
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # CloudWatch Dashboard for ECS
+  ECSDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${Environment}-ecs-dashboard"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "metrics": [
+                  [ "AWS/ECS", "CPUUtilization", "ClusterName", !Ref ClusterName, { "stat": "Average" } ]
+                ],
+                "period": 300,
+                "region": "${AWS::Region}",
+                "title": "ECS Cluster CPU Utilization"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "metrics": [
+                  [ "AWS/ECS", "MemoryUtilization", "ClusterName", !Ref ClusterName, { "stat": "Average" } ]
+                ],
+                "period": 300,
+                "region": "${AWS::Region}",
+                "title": "ECS Cluster Memory Utilization"
+              }
+            }
+          ]
+        }
+
+Conditions:
+  HasCustomKmsKey: !Not [ !Equals [ !Ref KmsKeyId, '' ] ]
+
+Outputs:
+  ClusterArn:
+    Description: ARN of the ECS Cluster
+    Value: !Ref ECSCluster
+    Export:
+      Name: !Sub "${Environment}-${AWS::StackName}-ClusterArn"
+      
+  ClusterName:
+    Description: Name of the ECS Cluster
+    Value: !Ref ECSCluster
+    Export:
+      Name: !Sub "${Environment}-${AWS::StackName}-ClusterName"
+    
+  ExecutionRoleArn:
+    Description: ARN of the ECS Task Execution Role
+    Value: !GetAtt ECSExecutionRole.Arn
+    Export:
+      Name: !Sub "${Environment}-${AWS::StackName}-ExecutionRoleArn"
+      
+  TaskRoleArn:
+    Description: ARN of the ECS Task Role
+    Value: !GetAtt ECSTaskRole.Arn
+    Export:
+      Name: !Sub "${Environment}-${AWS::StackName}-TaskRoleArn"
+      
+  LogGroupName:
+    Description: Name of the CloudWatch Log Group
+    Value: !Ref ECSLogGroup
+    Export:
+      Name: !Sub "${Environment}-${AWS::StackName}-LogGroupName"

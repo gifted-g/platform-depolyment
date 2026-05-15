@@ -1,0 +1,158 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: DocumentDB Cluster for Hoop Microservices (Production)
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [prod, staging]
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+
+  PrivateSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+
+  InstanceClass:
+    Type: String
+    Default: db.r5.large
+    AllowedValues:
+      - db.r5.large
+      - db.r5.xlarge
+      - db.r5.2xlarge
+    Description: DocumentDB instance class for production
+
+  InstanceCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 16
+    Description: Number of DocumentDB instances in the cluster
+
+  DBUsername:
+    Type: String
+    Default: admin
+
+  DBPassword:
+    Type: String
+    NoEcho: true
+
+Resources:
+  #
+  # Security Group for DocumentDB
+  #
+  DocumentDBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow MongoDB traffic only from ECS
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 27017
+          ToPort: 27017
+          SourceSecurityGroupId: !ImportValue
+            'Fn::Sub': '${Environment}-ecs-service-sg-id'
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-documentdb-sg"
+        - Key: Environment
+          Value: !Ref Environment
+
+  #
+  # Subnet Group
+  #
+  DocumentDBSubnetGroup:
+    Type: AWS::DocDB::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub "${Environment}-docdb-subnets"
+      DBSubnetGroupDescription: Private Subnets for DocumentDB
+      SubnetIds: !Ref PrivateSubnets
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-docdb-subnet-group"
+        - Key: Environment
+          Value: !Ref Environment
+
+  #
+  # Parameter group (optional tuning)
+  #
+  DocumentDBParameterGroup:
+    Type: AWS::DocDB::DBClusterParameterGroup
+    Properties:
+      Description: DocumentDB Params
+      Family: docdb5.0
+      Parameters:
+        tls: enabled
+        ttl_monitor: enabled
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-docdb-params"
+
+  #
+  # Store credentials in Secrets Manager
+  #
+  DocumentDBSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${Environment}/documentdb"
+      Description: DocumentDB Credentials
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username":"${DBUsername}"}'
+        GenerateStringKey: 'password'
+        PasswordLength: 30
+        ExcludePunctuation: true
+
+  #
+  # DocumentDB Cluster
+  #
+  DocumentDBCluster:
+    Type: AWS::DocDB::DBCluster
+    Properties:
+      DBClusterIdentifier: !Sub "${Environment}-docdb-cluster"
+      EngineVersion: "5.0.0"
+      DBSubnetGroupName: !Ref DocumentDBSubnetGroup
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Ref DBPassword
+      VpcSecurityGroupIds:
+        - !Ref DocumentDBSecurityGroup
+      BackupRetentionPeriod: 35
+      PreferredBackupWindow: "03:00-04:00"
+      PreferredMaintenanceWindow: "sun:04:00-sun:05:00"
+      DeletionProtection: true
+      StorageEncrypted: true
+      DBClusterParameterGroupName: !Ref DocumentDBParameterGroup
+      Port: 27017
+
+  #
+  # DB Instances (Multi-AZ via multiple instances)
+  #
+  DocumentDBInstance1:
+    Type: AWS::DocDB::DBInstance
+    Properties:
+      DBClusterIdentifier: !Ref DocumentDBCluster
+      DBInstanceClass: !Ref InstanceClass
+      DBInstanceIdentifier: !Sub "${Environment}-docdb-1"
+
+  DocumentDBInstance2:
+    Type: AWS::DocDB::DBInstance
+    Condition: CreateSecondInstance
+    Properties:
+      DBClusterIdentifier: !Ref DocumentDBCluster
+      DBInstanceClass: !Ref InstanceClass
+      DBInstanceIdentifier: !Sub "${Environment}-docdb-2"
+
+Conditions:
+  CreateSecondInstance: !Not [ !Equals [ !Ref InstanceCount, 1 ] ]
+
+Outputs:
+  DocumentDBEndpoint:
+    Value: !GetAtt DocumentDBCluster.Endpoint
+
+  DocumentDBReaderEndpoint:
+    Value: !GetAtt DocumentDBCluster.ReadEndpoint
+
+  DocumentDBSecretArn:
+    Value: !Ref DocumentDBSecret
+
+  DocumentDBSecurityGroupId:
+    Value: !Ref DocumentDBSecurityGroup

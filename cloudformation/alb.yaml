@@ -1,0 +1,233 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: Application Load Balancer for ECS Microservices (Production)
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [prod, staging]
+    Description: Deployment environment
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+
+  PublicSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+
+  SSLCertificateArn:
+    Type: String
+    Default: ""
+    Description: ACM certificate ARN for HTTPS listener
+
+Resources:
+  #
+  # Security Group for ALB
+  #
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow inbound HTTP/HTTPS traffic
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-alb-sg"
+        - Key: Environment
+          Value: !Ref Environment
+
+  #
+  # Application Load Balancer
+  #
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${Environment}-alb"
+      Subnets: !Ref PublicSubnets
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Type: application
+      IpAddressType: ipv4
+
+  #
+  # HTTP Listener (redirect to HTTPS)
+  #
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig:
+            Protocol: HTTPS
+            Port: "443"
+            StatusCode: HTTP_301
+
+  #
+  # HTTPS Listener (main routing)
+  #
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      Certificates:
+        - CertificateArn: !Ref SSLCertificateArn
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: "404"
+            ContentType: "text/plain"
+            MessageBody: "Not Found"
+
+  #
+  # Create 6 Target Groups (one per microservice)
+  #
+  WalletPaymentTG:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: wallet-payment-tg
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8090
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 20
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+
+  BackofficeTG:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: backoffice-tg
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8180
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health
+
+  AuthUserTG:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: auth-user-tg
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8080
+      VpcId: !Ref VpcId
+      HealthCheckPath: /actuator/health
+
+  GroupCommunityTG:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: group-community-tg
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8081
+      VpcId: !Ref VpcId
+      HealthCheckPath: /actuator/health
+
+  ChatNotificationTG:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: chat-notification-tg
+      TargetType: ip
+      Protocol: HTTP
+      Port: 3105
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health
+
+  #
+  # Listener rules for routing by path
+  #
+
+  WalletPaymentRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: ["/wallet/*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref WalletPaymentTG
+
+  BackofficeRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 20
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: ["/backoffice/*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BackofficeTG
+
+  AuthUserRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 30
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: ["/auth/*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref AuthUserTG
+
+  GroupCommunityRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 40
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: ["/group/*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref GroupCommunityTG
+
+  ChatNotificationRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpsListener
+      Priority: 50
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: ["/chat/*"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref ChatNotificationTG
+
+Outputs:
+  LoadBalancerDNS:
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+  WalletPaymentTGArn:
+    Value: !Ref WalletPaymentTG
+  BackofficeTGArn:
+    Value: !Ref BackofficeTG
+  AuthUserTGArn:
+    Value: !Ref AuthUserTG
+  GroupCommunityTGArn:
+    Value: !Ref GroupCommunityTG
+  ChatNotificationTGArn:
+    Value: !Ref ChatNotificationTG

@@ -1,0 +1,264 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Reusable ECS Fargate Service Module with Auto Scaling
+
+# ============================================================================
+# PART 9: REUSABLE ECS SERVICE TEMPLATE
+# ============================================================================
+
+Parameters:
+  Environment:
+    Type: String
+    Description: Environment name (prod, staging, dev)
+  
+  ServiceName:
+    Type: String
+    Description: Service name (e.g., wallet-payment, backoffice)
+  
+  ClusterArn:
+    Type: String
+    Description: ECS Cluster ARN
+  
+  ClusterName:
+    Type: String
+    Description: ECS Cluster Name
+  
+  ExecutionRoleArn:
+    Type: String
+    Description: ECS Task Execution Role ARN
+  
+  TaskRoleArn:
+    Type: String
+    Description: ECS Task Role ARN
+  
+  AutoScalingRoleArn:
+    Type: String
+    Description: ECS Auto Scaling Role ARN
+  
+  LogGroupName:
+    Type: String
+    Description: CloudWatch Log Group Name
+  
+  VpcId:
+    Type: String
+    Description: VPC ID
+  
+  PrivateSubnets:
+    Type: CommaDelimitedList
+    Description: Private subnet IDs
+  
+  ECSServiceSecurityGroupId:
+    Type: String
+    Description: ECS Service Security Group ID
+  
+  ALBTargetGroupArn:
+    Type: String
+    Description: ALB Target Group ARN
+  
+  ContainerPort:
+    Type: Number
+    Description: Container port number
+  
+  ContainerCpu:
+    Type: Number
+    Default: 512
+    Description: CPU units (256, 512, 1024, 2048, 4096)
+  
+  ContainerMemory:
+    Type: Number
+    Default: 1024
+    Description: Memory in MB (512, 1024, 2048, 4096, 8192, 16384)
+  
+  ECRImage:
+    Type: String
+    Description: ECR image URI
+  
+  DesiredCount:
+    Type: Number
+    Default: 2
+    Description: Desired number of tasks
+  
+  MinCapacity:
+    Type: Number
+    Default: 2
+    Description: Minimum number of tasks for auto scaling
+  
+  MaxCapacity:
+    Type: Number
+    Default: 6
+    Description: Maximum number of tasks for auto scaling
+  
+  HealthCheckPath:
+    Type: String
+    Default: /health
+    Description: Health check path
+  
+  HealthCheckInterval:
+    Type: Number
+    Default: 30
+    Description: Health check interval in seconds
+  
+  HealthCheckTimeout:
+    Type: Number
+    Default: 5
+    Description: Health check timeout in seconds
+  
+  HealthyThreshold:
+    Type: Number
+    Default: 2
+    Description: Healthy threshold count
+  
+  UnhealthyThreshold:
+    Type: Number
+    Default: 3
+    Description: Unhealthy threshold count
+  
+  CpuTargetValue:
+    Type: Number
+    Default: 70.0
+    Description: Target CPU utilization percentage for auto scaling
+  
+  MemoryTargetValue:
+    Type: Number
+    Default: 80.0
+    Description: Target memory utilization percentage for auto scaling
+  
+  EnvironmentVariablesList:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Comma-delimited list of environment variables (KEY=VALUE format)
+  
+  SecretsList:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Comma-delimited list of secret ARNs from Secrets Manager
+
+Resources:
+  # Task Definition
+  ECSTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${Environment}-${ServiceName}"
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: !Sub "${ContainerCpu}"
+      Memory: !Sub "${ContainerMemory}"
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      TaskRoleArn: !Ref TaskRoleArn
+      ContainerDefinitions:
+        - Name: !Ref ServiceName
+          Image: !Ref ECRImage
+          Essential: true
+          PortMappings:
+            - ContainerPort: !Ref ContainerPort
+              Protocol: tcp
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroupName
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: !Sub "${ServiceName}"
+          Environment: !If
+            - HasEnvironmentVariables
+            - !Ref EnvironmentVariablesList
+            - !Ref "AWS::NoValue"
+          Secrets: !If
+            - HasSecrets
+            - !Ref SecretsList
+            - !Ref "AWS::NoValue"
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - !Sub "curl -f http://localhost:${ContainerPort}${HealthCheckPath} || exit 1"
+            Interval: !Ref HealthCheckInterval
+            Timeout: !Ref HealthCheckTimeout
+            Retries: 3
+            StartPeriod: 60
+
+  # ECS Service
+  ECSService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub "${Environment}-${ServiceName}"
+      Cluster: !Ref ClusterArn
+      TaskDefinition: !Ref ECSTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: !Ref DesiredCount
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          Subnets: !Ref PrivateSubnets
+          SecurityGroups:
+            - !Ref ECSServiceSecurityGroupId
+          AssignPublicIp: DISABLED
+      LoadBalancers:
+        - ContainerName: !Ref ServiceName
+          ContainerPort: !Ref ContainerPort
+          TargetGroupArn: !Ref ALBTargetGroupArn
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MaximumPercent: 200
+        MinimumHealthyPercent: 100
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-${ServiceName}"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Auto Scaling Target
+  ECSScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: !Ref MaxCapacity
+      MinCapacity: !Ref MinCapacity
+      ResourceId: !Sub "service/${ClusterName}/${ECSService.Name}"
+      RoleARN: !Ref AutoScalingRoleArn
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  # CPU-based Auto Scaling Policy
+  ECSCPUScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${Environment}-${ServiceName}-cpu-scaling"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ECSScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: !Ref CpuTargetValue
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+  # Memory-based Auto Scaling Policy
+  ECSMemoryScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${Environment}-${ServiceName}-memory-scaling"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ECSScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: !Ref MemoryTargetValue
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageMemoryUtilization
+        ScaleInCooldown: 60
+        ScaleOutCooldown: 60
+
+Conditions:
+  HasEnvironmentVariables: !Not [!Equals [!Join ["", !Ref EnvironmentVariablesList], ""]]
+  HasSecrets: !Not [!Equals [!Join ["", !Ref SecretsList], ""]]
+
+Outputs:
+  ServiceName:
+    Description: ECS Service Name
+    Value: !GetAtt ECSService.Name
+  
+  ServiceArn:
+    Description: ECS Service ARN
+    Value: !Ref ECSService
+  
+  TaskDefinitionArn:
+    Description: Task Definition ARN
+    Value: !Ref ECSTaskDefinition

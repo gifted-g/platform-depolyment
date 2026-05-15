@@ -1,0 +1,1025 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Production-grade AWS Infrastructure for Hoop Microservices - Master Template
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [prod, staging, dev]
+    Description: Environment name
+  
+  VpcCidr:
+    Type: String
+    Default: 10.0.0.0/16
+    Description: CIDR block for VPC
+  
+  PublicSubnet1Cidr:
+    Type: String
+    Default: 10.0.1.0/24
+    Description: CIDR block for public subnet 1
+  
+  PublicSubnet2Cidr:
+    Type: String
+    Default: 10.0.2.0/24
+    Description: CIDR block for public subnet 2
+  
+  PrivateSubnet1Cidr:
+    Type: String
+    Default: 10.0.10.0/24
+    Description: CIDR block for private subnet 1
+  
+  PrivateSubnet2Cidr:
+    Type: String
+    Default: 10.0.20.0/24
+    Description: CIDR block for private subnet 2
+  
+  ECRAccountId:
+    Type: String
+    Default: 434909725294
+    Description: AWS Account ID for ECR repository
+  
+  AWSRegion:
+    Type: String
+    Default: us-east-1
+    Description: AWS Region
+  
+  SSLCertificateArn:
+    Type: String
+    Description: ACM Certificate ARN for HTTPS listener
+    Default: ""
+  
+  DBUsername:
+    Type: String
+    Default: postgres
+    NoEcho: true
+    Description: RDS master username
+  
+  DBPassword:
+    Type: String
+    NoEcho: true
+    Description: RDS master password (will be stored in Secrets Manager)
+  
+  DocumentDBUsername:
+    Type: String
+    Default: docdbadmin
+    NoEcho: true
+    Description: DocumentDB master username (cannot be 'admin' as it's reserved)
+  
+  DocumentDBPassword:
+    Type: String
+    NoEcho: true
+    Description: DocumentDB master password (will be stored in Secrets Manager)
+  
+  EC2KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: EC2 Key Pair for Coturn server SSH access
+
+# ============================================================================
+# PART 1: VPC
+# ============================================================================
+
+Resources:
+  # VPC
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-vpc"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Internet Gateway
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-igw"
+
+  IGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+# ============================================================================
+# PART 2: SUBNETS
+# ============================================================================
+
+  # Public Subnets
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet1Cidr
+      MapPublicIpOnLaunch: true
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-public-subnet-1"
+        - Key: Environment
+          Value: !Ref Environment
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet2Cidr
+      MapPublicIpOnLaunch: true
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-public-subnet-2"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Private Subnets
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnet1Cidr
+      MapPublicIpOnLaunch: false
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-private-subnet-1"
+        - Key: Environment
+          Value: !Ref Environment
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PrivateSubnet2Cidr
+      MapPublicIpOnLaunch: false
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-private-subnet-2"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Route Tables
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-public-rtb"
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IGWAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RTBAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RTBAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  # NAT Gateways
+  NatEIP1:
+    Type: AWS::EC2::EIP
+    DependsOn: IGWAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-nat-eip-1"
+
+  NatEIP2:
+    Type: AWS::EC2::EIP
+    DependsOn: IGWAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-nat-eip-2"
+
+  NatGateway1:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEIP1.AllocationId
+      SubnetId: !Ref PublicSubnet1
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-nat-gw-1"
+
+  NatGateway2:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEIP2.AllocationId
+      SubnetId: !Ref PublicSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-nat-gw-2"
+
+  PrivateRouteTable1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-private-rtb-1"
+
+  PrivateRoute1:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable1
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway1
+
+  PrivateSubnet1RTBAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable1
+
+  PrivateRouteTable2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-private-rtb-2"
+
+  PrivateRoute2:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable2
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway2
+
+  PrivateSubnet2RTBAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable2
+
+# ============================================================================
+# PART 3: ECS CLUSTER
+# ============================================================================
+
+  # Common Security Group for ECS Services (must be defined before data services)
+  ECSServiceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Common security group for ECS services
+      VpcId: !Ref VPC
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Allow all outbound
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-ecs-service-sg"
+
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub "${Environment}-hoop-cluster"
+      CapacityProviders:
+        - FARGATE
+        - FARGATE_SPOT
+      DefaultCapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Weight: 1
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-hoop-cluster"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # CloudWatch Log Group for ECS
+  ECSLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${Environment}"
+      RetentionInDays: 30
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-ecs-logs"
+
+  # IAM Role for ECS Task Execution
+  ECSExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Environment}-ecs-execution-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: SecretsManagerAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Environment}/*"
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-ecs-execution-role"
+
+  # IAM Role for ECS Tasks (application role)
+  ECSTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Environment}-ecs-task-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CloudWatchLogsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecs/${Environment}:*"
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-ecs-task-role"
+
+  # IAM Role for Auto Scaling
+  ECSAutoScalingRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Environment}-ecs-autoscaling-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: application-autoscaling.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonEC2ContainerServiceAutoscaleRole
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-ecs-autoscaling-role"
+
+# ============================================================================
+# PART 4: APPLICATION LOAD BALANCER
+# ============================================================================
+
+  # Security Group for ALB
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Application Load Balancer
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP from internet
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS from internet
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Allow all outbound
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-alb-sg"
+
+  # Application Load Balancer
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${Environment}-hoop-alb"
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-hoop-alb"
+
+  # HTTP Listener (redirect to HTTPS)
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig:
+            Protocol: HTTPS
+            Port: 443
+            StatusCode: HTTP_301
+
+  # HTTPS Listener
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasSSLCertificate
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      Certificates:
+        - CertificateArn: !Ref SSLCertificateArn
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: 404
+            ContentType: text/plain
+            MessageBody: "Service not found"
+
+  # HTTP Listener (fallback if no SSL cert - this will be the main listener)
+  HttpListenerFallback:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: NoSSLCertificate
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: 404
+            ContentType: text/plain
+            MessageBody: "Service not found"
+  
+
+# ============================================================================
+# PART 5: RDS POSTGRES
+# ============================================================================
+
+  # Security Group for RDS
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for RDS PostgreSQL
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref ECSServiceSecurityGroup
+          Description: PostgreSQL from ECS tasks
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-rds-sg"
+
+  # DB Subnet Group
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for RDS PostgreSQL
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-rds-subnet-group"
+
+  # Secrets Manager Secret for RDS (host will be added after RDS is created)
+  RDSSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${Environment}/rds/postgres"
+      Description: RDS PostgreSQL credentials
+      SecretString: !Sub |
+        {
+          "username": "${DBUsername}",
+          "password": "${DBPassword}",
+          "engine": "postgres",
+          "port": 5432,
+          "dbname": "thriftdb"
+        }
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-rds-secret"
+
+  # RDS PostgreSQL Instance
+  RDSInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: !Sub "${Environment}-postgres"
+      DBInstanceClass: db.t3.micro
+      Engine: postgres
+      EngineVersion: "15.4"
+      AllocatedStorage: 20
+      StorageType: gp2
+      MasterUsername: !Ref DBUsername
+      MasterUserPassword: !Ref DBPassword
+      DBName: thriftdb
+      VPCSecurityGroups:
+        - !Ref RDSSecurityGroup
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      MultiAZ: false
+      PubliclyAccessible: false
+      BackupRetentionPeriod: 7
+      PreferredBackupWindow: "03:00-04:00"
+      PreferredMaintenanceWindow: "sun:04:00-sun:05:00"
+      StorageEncrypted: true
+      DeletionProtection: true
+      EnablePerformanceInsights: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-postgres"
+
+# ============================================================================
+# PART 6: DOCUMENTDB (MONGODB)
+# ============================================================================
+
+  # Security Group for DocumentDB
+  DocumentDBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for DocumentDB
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 27017
+          ToPort: 27017
+          SourceSecurityGroupId: !Ref ECSServiceSecurityGroup
+          Description: MongoDB from ECS tasks
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-documentdb-sg"
+
+  # DocumentDB Subnet Group
+  DocumentDBSubnetGroup:
+    Type: AWS::DocDB::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub "${Environment}-docdb-subnet-group"
+      DBSubnetGroupDescription: Private subnets for DocumentDB
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-docdb-subnet-group"
+
+  # DocumentDB Parameter Group
+  DocumentDBParameterGroup:
+    Type: AWS::DocDB::DBClusterParameterGroup
+    Properties:
+      Description: DocumentDB parameter group
+      Family: docdb5.0
+      Parameters:
+        tls: enabled
+        ttl_monitor: enabled
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-docdb-params"
+
+  # Secrets Manager Secret for DocumentDB
+  DocumentDBSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${Environment}/documentdb"
+      Description: DocumentDB credentials
+      SecretString: !Sub |
+        {
+          "username": "${DocumentDBUsername}",
+          "password": "${DocumentDBPassword}",
+          "engine": "docdb",
+          "port": 27017,
+          "dbname": "thriftdb"
+        }
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-documentdb-secret"
+
+  # DocumentDB Cluster
+  DocumentDBCluster:
+    Type: AWS::DocDB::DBCluster
+    Properties:
+      DBClusterIdentifier: !Sub "${Environment}-docdb-cluster"
+      EngineVersion: "5.0.0"
+      MasterUsername: !Ref DocumentDBUsername
+      MasterUserPassword: !Ref DocumentDBPassword
+      DBSubnetGroupName: !Ref DocumentDBSubnetGroup
+      VpcSecurityGroupIds:
+        - !Ref DocumentDBSecurityGroup
+      BackupRetentionPeriod: 7
+      PreferredBackupWindow: "03:00-04:00"
+      PreferredMaintenanceWindow: "sun:04:00-sun:05:00"
+      StorageEncrypted: true
+      DeletionProtection: false
+      DBClusterParameterGroupName: !Ref DocumentDBParameterGroup
+      Port: 27017
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-docdb-cluster"
+
+  # DocumentDB Instance
+  DocumentDBInstance:
+    Type: AWS::DocDB::DBInstance
+    Properties:
+      DBInstanceIdentifier: !Sub "${Environment}-docdb-instance"
+      DBClusterIdentifier: !Ref DocumentDBCluster
+      DBInstanceClass: db.t4g.medium
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-docdb-instance"
+
+# ============================================================================
+# PART 7: REDIS ELASTICACHE
+# ============================================================================
+
+  # Security Group for Redis
+  RedisSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Redis ElastiCache
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          SourceSecurityGroupId: !Ref ECSServiceSecurityGroup
+          Description: Redis from ECS tasks
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-redis-sg"
+
+  # Redis Subnet Group
+  RedisSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      Description: Private subnets for Redis
+      SubnetIds:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
+      CacheSubnetGroupName: !Sub "${Environment}-redis-subnet-group"
+
+  # Redis Parameter Group
+  RedisParameterGroup:
+    Type: AWS::ElastiCache::ParameterGroup
+    Properties:
+      CacheParameterGroupFamily: redis7
+      CacheParameterGroupName: !Sub "${Environment}-redis-params"
+      Description: Redis parameter group
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-redis-params"
+
+  # Redis Cache Cluster
+  RedisCluster:
+    Type: AWS::ElastiCache::CacheCluster
+    Properties:
+      Engine: redis
+      EngineVersion: "7.0"
+      CacheNodeType: cache.t3.micro
+      NumCacheNodes: 1
+      VpcSecurityGroupIds:
+        - !Ref RedisSecurityGroup
+      CacheSubnetGroupName: !Ref RedisSubnetGroup
+      CacheParameterGroupName: !Ref RedisParameterGroup
+      AutoMinorVersionUpgrade: true
+      PreferredMaintenanceWindow: "sun:05:00-sun:06:00"
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-redis-cluster"
+
+# ============================================================================
+# PART 8: COTURN EC2 INSTANCE
+# ============================================================================
+
+  # Security Group for Coturn
+  CoturnSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for Coturn STUN/TURN server
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH access
+        - IpProtocol: udp
+          FromPort: 3478
+          ToPort: 3478
+          CidrIp: 0.0.0.0/0
+          Description: STUN/TURN UDP
+        - IpProtocol: tcp
+          FromPort: 3478
+          ToPort: 3478
+          CidrIp: 0.0.0.0/0
+          Description: STUN/TURN TCP
+        - IpProtocol: udp
+          FromPort: 49152
+          ToPort: 65535
+          CidrIp: 0.0.0.0/0
+          Description: TURN relay range UDP
+        - IpProtocol: tcp
+          FromPort: 49152
+          ToPort: 65535
+          CidrIp: 0.0.0.0/0
+          Description: TURN relay range TCP
+        - IpProtocol: tcp
+          FromPort: 5349
+          ToPort: 5349
+          CidrIp: 0.0.0.0/0
+          Description: STUN/TURN TLS
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-coturn-sg"
+
+  # IAM Role for Coturn EC2
+  CoturnInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Environment}-coturn-instance-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+      Policies:
+        - PolicyName: EC2AutoRecovery
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeInstanceStatus
+                Resource: "*"
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-coturn-instance-role"
+
+  CoturnInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref CoturnInstanceRole
+      InstanceProfileName: !Sub "${Environment}-coturn-profile"
+
+  # EC2 Instance for Coturn
+  CoturnInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.medium
+      ImageId: !Sub "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/amzn2-ami-hvm-x86_64-gp2}}"
+      KeyName: !Ref EC2KeyPairName
+      IamInstanceProfile: !Ref CoturnInstanceProfile
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: true
+          DeviceIndex: 0
+          SubnetId: !Ref PublicSubnet1
+          GroupSet:
+            - !Ref CoturnSecurityGroup
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          yum update -y
+          amazon-linux-extras enable epel -y
+          yum install -y coturn
+          
+          # Configure Coturn (external-ip/relay-ip required for NAT; TCP relay needs SG 49152-65535 TCP)
+          PUBLIC_IP=$(curl -s http://169.254.169.254/latest/meta-data/public-ipv4)
+          LOCAL_IP=$(curl -s http://169.254.169.254/latest/meta-data/local-ipv4)
+          cat > /etc/turnserver.conf << EOF
+          listening-port=3478
+          tls-listening-port=5349
+          fingerprint
+          lt-cred-mech
+          realm=${Environment}.hoop.com
+          user=hoopuser:hooppassword
+          cert=/etc/ssl/certs/ssl-cert-snakeoil.pem
+          pkey=/etc/ssl/private/ssl-cert-snakeoil.key
+          min-port=49152
+          max-port=65535
+          external-ip=$PUBLIC_IP/$LOCAL_IP
+          relay-ip=$LOCAL_IP
+          verbose
+          EOF
+          
+          systemctl enable coturn
+          systemctl start coturn
+      Tags:
+        - Key: Name
+          Value: !Sub "${Environment}-coturn"
+        - Key: Environment
+          Value: !Ref Environment
+
+  # EC2 Auto Recovery Configuration
+  CoturnAutoRecoveryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Environment}-coturn-auto-recovery"
+      AlarmDescription: Auto-recover Coturn EC2 instance on system status check failure
+      MetricName: StatusCheckFailed_System
+      Namespace: AWS/EC2
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref CoturnInstance
+      AlarmActions:
+        - !Sub "arn:aws:automate:${AWS::Region}:ec2:recover"
+
+# Conditions
+Conditions:
+  HasSSLCertificate: !Not [!Equals [!Ref SSLCertificateArn, ""]]
+  NoSSLCertificate: !Equals [!Ref SSLCertificateArn, ""]
+
+# Outputs
+Outputs:
+  VpcId:
+    Description: VPC ID
+    Value: !Ref VPC
+    Export:
+      Name: !Sub "${Environment}-vpc-id"
+
+  PublicSubnets:
+    Description: Public Subnet IDs
+    Value: !Join [",", [!Ref PublicSubnet1, !Ref PublicSubnet2]]
+    Export:
+      Name: !Sub "${Environment}-public-subnets"
+
+  PrivateSubnets:
+    Description: Private Subnet IDs
+    Value: !Join [",", [!Ref PrivateSubnet1, !Ref PrivateSubnet2]]
+    Export:
+      Name: !Sub "${Environment}-private-subnets"
+
+  ECSClusterArn:
+    Description: ECS Cluster ARN
+    Value: !Ref ECSCluster
+    Export:
+      Name: !Sub "${Environment}-ecs-cluster-arn"
+
+  ECSClusterName:
+    Description: ECS Cluster Name
+    Value: !GetAtt ECSCluster.ClusterName
+    Export:
+      Name: !Sub "${Environment}-ecs-cluster-name"
+
+  ECSExecutionRoleArn:
+    Description: ECS Task Execution Role ARN
+    Value: !GetAtt ECSExecutionRole.Arn
+    Export:
+      Name: !Sub "${Environment}-ecs-execution-role-arn"
+
+  ECSTaskRoleArn:
+    Description: ECS Task Role ARN
+    Value: !GetAtt ECSTaskRole.Arn
+    Export:
+      Name: !Sub "${Environment}-ecs-task-role-arn"
+
+  ECSAutoScalingRoleArn:
+    Description: ECS Auto Scaling Role ARN
+    Value: !GetAtt ECSAutoScalingRole.Arn
+    Export:
+      Name: !Sub "${Environment}-ecs-autoscaling-role-arn"
+
+  LoadBalancerDNS:
+    Description: Application Load Balancer DNS Name
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+    Export:
+      Name: !Sub "${Environment}-alb-dns"
+
+  LoadBalancerArn:
+    Description: Application Load Balancer ARN
+    Value: !Ref ApplicationLoadBalancer
+    Export:
+      Name: !Sub "${Environment}-alb-arn"
+
+  HttpListenerArn:
+    Description: HTTP Listener ARN
+    Value: !Ref HttpListener
+    Export:
+      Name: !Sub "${Environment}-http-listener-arn"
+
+  HttpsListenerArn:
+    Description: HTTPS Listener ARN
+    Condition: HasSSLCertificate
+    Value: !Ref HttpsListener
+    Export:
+      Name: !Sub "${Environment}-https-listener-arn"
+
+  MainListenerArn:
+    Description: Main Listener ARN (HTTP or HTTPS)
+    Value: !If
+      - HasSSLCertificate
+      - !Ref HttpsListener
+      - !If
+        - NoSSLCertificate
+        - !Ref HttpListenerFallback
+        - !Ref HttpListener
+    Export:
+      Name: !Sub "${Environment}-main-listener-arn"
+
+  ALBSecurityGroupId:
+    Description: ALB Security Group ID
+    Value: !Ref ALBSecurityGroup
+    Export:
+      Name: !Sub "${Environment}-alb-sg-id"
+
+  ECSServiceSecurityGroupId:
+    Description: ECS Service Security Group ID
+    Value: !Ref ECSServiceSecurityGroup
+    Export:
+      Name: !Sub "${Environment}-ecs-service-sg-id"
+
+  RDSHostname:
+    Description: RDS PostgreSQL Endpoint
+    Value: !GetAtt RDSInstance.Endpoint.Address
+    Export:
+      Name: !Sub "${Environment}-rds-hostname"
+
+  RDSPort:
+    Description: RDS PostgreSQL Port
+    Value: !GetAtt RDSInstance.Endpoint.Port
+    Export:
+      Name: !Sub "${Environment}-rds-port"
+
+  RDSSecretArn:
+    Description: RDS Secret ARN
+    Value: !Ref RDSSecret
+    Export:
+      Name: !Sub "${Environment}-rds-secret-arn"
+
+  DocumentDBEndpoint:
+    Description: DocumentDB Cluster Endpoint
+    Value: !GetAtt DocumentDBCluster.Endpoint
+    Export:
+      Name: !Sub "${Environment}-documentdb-endpoint"
+
+  DocumentDBSecretArn:
+    Description: DocumentDB Secret ARN
+    Value: !Ref DocumentDBSecret
+    Export:
+      Name: !Sub "${Environment}-documentdb-secret-arn"
+
+  RedisEndpoint:
+    Description: Redis ElastiCache Endpoint
+    Value: !GetAtt RedisCluster.RedisEndpoint.Address
+    Export:
+      Name: !Sub "${Environment}-redis-endpoint"
+
+  RedisPort:
+    Description: Redis ElastiCache Port
+    Value: !GetAtt RedisCluster.RedisEndpoint.Port
+    Export:
+      Name: !Sub "${Environment}-redis-port"
+
+  CoturnPublicIP:
+    Description: Coturn EC2 Instance Public IP
+    Value: !GetAtt CoturnInstance.PublicIp
+    Export:
+      Name: !Sub "${Environment}-coturn-public-ip"
+
+  CoturnSecurityGroupId:
+    Description: Coturn Security Group ID
+    Value: !Ref CoturnSecurityGroup
+    Export:
+      Name: !Sub "${Environment}-coturn-sg-id"
+
